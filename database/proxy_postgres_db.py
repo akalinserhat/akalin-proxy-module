@@ -24,7 +24,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Generator, List, Optional, Set, Tuple
 
 PROXY_PG_HOST = os.getenv("PROXY_POSTGRES_HOST", os.getenv("POSTGRES_HOST", "127.0.0.1"))
 PROXY_PG_PORT = int(os.getenv("PROXY_POSTGRES_PORT", os.getenv("POSTGRES_PORT", "5432")))
@@ -40,6 +40,7 @@ assert _drv_spec and _drv_spec.loader
 _drv_mod = importlib.util.module_from_spec(_drv_spec)
 _drv_spec.loader.exec_module(_drv_mod)
 PgWireConnection = _drv_mod.PgWireConnection
+PgWireConnectionPool = _drv_mod.PgWireConnectionPool
 
 _schema_path = Path(__file__).resolve().parent / "schema.sql"
 _raw_schema = _schema_path.read_text(encoding="utf-8")
@@ -50,22 +51,36 @@ SCHEMA_SQL = re.sub(
     flags=re.IGNORECASE,
 )
 
+_SSL_CONTEXT_LOCK = threading.Lock()
+_SHARED_SSL_CONTEXT: Optional[ssl.SSLContext] = None
+
 
 def _create_verified_ssl_context() -> ssl.SSLContext:
-    """macOS / Linux ortamlarında sistem CA sertifikalarını yükleyen doğrulanmış SSL bağlamı döner."""
-    try:
-        if os.path.exists("/etc/ssl/cert.pem"):
-            return ssl.create_default_context(cafile="/etc/ssl/cert.pem")
-        ctx = ssl.create_default_context()
-        if ctx.cert_store_stats().get("x509_ca", 0) > 0:
-            return ctx
-    except Exception:
-        pass
-    try:
-        import certifi  # type: ignore
-        return ssl.create_default_context(cafile=certifi.where())
-    except Exception:
-        return ssl.create_default_context()
+    """macOS / Linux ortamlarında sistem CA sertifikalarını tek sefer yükleyip paylaşımlı SSL bağlamı döner."""
+    global _SHARED_SSL_CONTEXT
+    if _SHARED_SSL_CONTEXT is not None:
+        return _SHARED_SSL_CONTEXT
+    with _SSL_CONTEXT_LOCK:
+        if _SHARED_SSL_CONTEXT is not None:
+            return _SHARED_SSL_CONTEXT
+        ctx: Optional[ssl.SSLContext] = None
+        try:
+            if os.path.exists("/etc/ssl/cert.pem"):
+                ctx = ssl.create_default_context(cafile="/etc/ssl/cert.pem")
+            else:
+                candidate = ssl.create_default_context()
+                if candidate.cert_store_stats().get("x509_ca", 0) > 0:
+                    ctx = candidate
+        except Exception:
+            ctx = None
+        if ctx is None:
+            try:
+                import certifi  # type: ignore
+                ctx = ssl.create_default_context(cafile=certifi.where())
+            except Exception:
+                ctx = ssl.create_default_context()
+        _SHARED_SSL_CONTEXT = ctx
+        return ctx
 
 PROXY_FEED_SOURCES: Dict[str, List[str]] = {
     "http": [
@@ -202,6 +217,17 @@ class ProxyPostgresDatabaseManager:
         self._heal_lock = threading.Lock()
         self._rotation_cursor: int = 0
         self._pool_verified_at: float = 0.0
+        self._active_creds: Optional[Tuple[str, str]] = None
+        self._active_cache_lock = threading.RLock()
+        self._active_cache: Optional[List[Dict[str, Any]]] = None
+        self._active_cache_ts: float = 0.0
+        self._active_cache_ttl: float = 10.0
+        self._temp_block_lock = threading.Lock()
+        self._temp_blocked_ids: Dict[str, float] = {}
+        self._temp_blocked_endpoints: Dict[str, float] = {}
+        self._domain_lock = threading.Lock()
+        self._domain_scores: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._replenish_callback: Optional[Callable[[int], None]] = None
         self._proxy_runtime_stats: Dict[str, Any] = {
             "total_batches": 0,
             "proxied_tunnel_batches": 0,
@@ -211,19 +237,193 @@ class ProxyPostgresDatabaseManager:
             "used_proxy_ids": [],
             "used_proxy_endpoints": [],
         }
+        pool_min = int(os.getenv("PROXY_PG_POOL_MIN_SIZE", "2"))
+        pool_max = int(os.getenv("PROXY_PG_POOL_MAX_SIZE", "16"))
+        self._pool = PgWireConnectionPool(
+            factory=self._open_connection,
+            min_size=pool_min,
+            max_size=pool_max,
+        )
         if not self._is_initialized_fast():
             self._ensure_database_exists()
             self._initialize_schema_and_seed()
 
+    def set_replenish_callback(self, callback: Optional[Callable[[int], None]]) -> None:
+        """Aktif proxy sayısı eşik altına indiğinde arka planda tetiklenecek takviye işleyicisini kaydeder."""
+        self._replenish_callback = callback
+
+    def warm_up_pool(self) -> int:
+        """Başlangıçta PostgreSQL bağlantı havuzunu ve aktif proxy önbelleğini ısıtır."""
+        warmed = self._pool.warm_up()
+        try:
+            self._get_cached_active_proxies(force_refresh=True)
+        except Exception:
+            pass
+        return warmed
+
+    def close_pool(self) -> None:
+        """Kapanışta tüm PostgreSQL havuz soketlerini temiz biçimde kapatır."""
+        self._pool.close_all()
+
+    def pool_stats(self) -> Dict[str, Any]:
+        """PostgreSQL bağlantı havuzunun anlık durumunu döner."""
+        return self._pool.stats()
+
+    def invalidate_active_cache(self) -> None:
+        """Aktif proxy listesi bellek önbelleğini geçersiz kılar."""
+        with self._active_cache_lock:
+            self._active_cache = None
+            self._active_cache_ts = 0.0
+
+    @staticmethod
+    def normalize_target_host(target: Optional[str]) -> str:
+        """URL veya ham alan adından normalize edilmiş küçük harfli hedef host adı çıkarır."""
+        raw = (target or "").strip().lower()
+        if not raw:
+            return ""
+        if "://" in raw:
+            try:
+                parsed = urllib.parse.urlparse(raw)
+                return (parsed.hostname or "").strip().lower()
+            except Exception:
+                return ""
+        return raw.split("/", 1)[0].split(":", 1)[0].strip().lower()
+
+    def mark_temp_blocked(
+        self,
+        proxy_id: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        ttl_sec: float = 120.0,
+    ) -> None:
+        """Arıza bildirilen proxy'yi beklemeden (<1ms) bellek içi geçici engelleme listesine alır."""
+        exp = time.time() + max(5.0, ttl_sec)
+        clean_ep = (endpoint or "").strip()
+        if "://" in clean_ep:
+            clean_ep = clean_ep.split("://", 1)[1].strip()
+        with self._temp_block_lock:
+            if proxy_id:
+                self._temp_blocked_ids[str(proxy_id)] = exp
+            if clean_ep:
+                self._temp_blocked_endpoints[clean_ep] = exp
+
+    def clear_temp_blocked(
+        self,
+        proxy_id: Optional[str] = None,
+        endpoint: Optional[str] = None,
+    ) -> None:
+        """Geçici engelleme kaydını kaldırır."""
+        clean_ep = (endpoint or "").strip()
+        if "://" in clean_ep:
+            clean_ep = clean_ep.split("://", 1)[1].strip()
+        with self._temp_block_lock:
+            if proxy_id:
+                self._temp_blocked_ids.pop(str(proxy_id), None)
+            if clean_ep:
+                self._temp_blocked_endpoints.pop(clean_ep, None)
+
+    def _get_temp_blocked_sets(self) -> Tuple[Set[str], Set[str]]:
+        now = time.time()
+        with self._temp_block_lock:
+            expired_ids = [k for k, exp in self._temp_blocked_ids.items() if exp <= now]
+            for k in expired_ids:
+                self._temp_blocked_ids.pop(k, None)
+            expired_eps = [k for k, exp in self._temp_blocked_endpoints.items() if exp <= now]
+            for k in expired_eps:
+                self._temp_blocked_endpoints.pop(k, None)
+            return (set(self._temp_blocked_ids.keys()), set(self._temp_blocked_endpoints.keys()))
+
+    def record_domain_outcome(
+        self,
+        proxy_id: str,
+        target_host: Optional[str],
+        success: bool,
+    ) -> None:
+        """`(proxy_id, target_host)` bazında alan adı sağlık skorunu günceller."""
+        host = self.normalize_target_host(target_host)
+        if not proxy_id or not host:
+            return
+        now = time.time()
+        key = (str(proxy_id), host)
+        with self._domain_lock:
+            entry = self._domain_scores.setdefault(
+                key,
+                {
+                    "successes": 0,
+                    "failures": 0,
+                    "consecutive_failures": 0,
+                    "penalty_until": 0.0,
+                    "last_ok_at": 0.0,
+                },
+            )
+            if success:
+                entry["successes"] += 1
+                entry["consecutive_failures"] = 0
+                entry["penalty_until"] = 0.0
+                entry["last_ok_at"] = now
+            else:
+                entry["failures"] += 1
+                entry["consecutive_failures"] += 1
+                penalty = min(600.0, 90.0 * entry["consecutive_failures"])
+                entry["penalty_until"] = now + penalty
+
+    def _domain_rank_tuple(self, proxy_id: str, target_host: str) -> Tuple[int, int]:
+        """Alan adı skoruna göre sıralama önceliği döner: (cezalı_mı 0/1, -başarı_puanı)."""
+        if not target_host:
+            return (0, 0)
+        now = time.time()
+        with self._domain_lock:
+            entry = self._domain_scores.get((str(proxy_id), target_host))
+            if not entry:
+                return (0, 0)
+            is_penalized = 1 if float(entry.get("penalty_until") or 0.0) > now else 0
+            net_score = int(entry.get("successes") or 0) - int(entry.get("failures") or 0)
+            return (is_penalized, -net_score)
+
+    def _get_cached_active_proxies(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        """Aktif proxy listesini kısa TTL bellek önbelleğinden (<0.2ms) döner."""
+        now = time.monotonic()
+        with self._active_cache_lock:
+            if (
+                not force_refresh
+                and self._active_cache is not None
+                and (now - self._active_cache_ts) < self._active_cache_ttl
+            ):
+                snapshot = [dict(p) for p in self._active_cache]
+            else:
+                snapshot = None
+
+        if snapshot is None:
+            with self.connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, protocol, endpoint, country, city, proxy_type,
+                           provider, latency_ms, status, fails
+                    FROM proxy_nodes
+                    WHERE status = 'active'
+                    ORDER BY fails ASC, latency_ms ASC, id ASC
+                    """
+                ).fetchall()
+                loaded = [dict(r) for r in rows]
+            with self._active_cache_lock:
+                self._active_cache = loaded
+                self._active_cache_ts = time.monotonic()
+            snapshot = [dict(p) for p in loaded]
+
+        blocked_ids, blocked_eps = self._get_temp_blocked_sets()
+        if not blocked_ids and not blocked_eps:
+            return snapshot
+        return [
+            p
+            for p in snapshot
+            if str(p.get("id")) not in blocked_ids and str(p.get("endpoint")) not in blocked_eps
+        ]
+
     def _is_initialized_fast(self) -> bool:
         """Veritabanı ve tablolar zaten hazırsa başlangıçta DDL/migrasyon çalıştırmaz."""
         try:
-            conn = self._open_connection()
-            try:
+            with self.connection() as conn:
                 row = conn.execute("SELECT COUNT(1) AS c FROM proxy_nodes").fetchone()
                 return bool(row and int(row["c"] or 0) > 0)
-            finally:
-                conn.close()
         except Exception:
             return False
 
@@ -248,8 +448,22 @@ class ProxyPostgresDatabaseManager:
             )
 
     def _open_connection(self) -> PgWireConnection:
+        if self._active_creds is not None:
+            user, pwd = self._active_creds
+            try:
+                return PgWireConnection(
+                    host=PROXY_PG_HOST,
+                    port=PROXY_PG_PORT,
+                    user=user,
+                    password=pwd,
+                    database=PROXY_PG_DB,
+                    timeout=25.0,
+                )
+            except Exception:
+                self._active_creds = None
+
         try:
-            return PgWireConnection(
+            conn = PgWireConnection(
                 host=PROXY_PG_HOST,
                 port=PROXY_PG_PORT,
                 user=PROXY_PG_USER,
@@ -257,8 +471,10 @@ class ProxyPostgresDatabaseManager:
                 database=PROXY_PG_DB,
                 timeout=25.0,
             )
+            self._active_creds = (PROXY_PG_USER, PROXY_PG_PASSWORD)
+            return conn
         except Exception:
-            return PgWireConnection(
+            conn = PgWireConnection(
                 host=PROXY_PG_HOST,
                 port=PROXY_PG_PORT,
                 user="gateway",
@@ -266,20 +482,42 @@ class ProxyPostgresDatabaseManager:
                 database=PROXY_PG_DB,
                 timeout=25.0,
             )
+            self._active_creds = ("gateway", "gateway_secret_password")
+            return conn
 
     @contextmanager
-    def connection(self) -> Iterator[PgWireConnection]:
-        with self._lock:
-            conn = self._open_connection()
+    def connection(self) -> Generator[PgWireConnection, None, None]:
+        """Thread-safe, bağlantı havuzlu PostgreSQL (`akalin_proxy_db`) bağlamı döner."""
+        conn = self._pool.acquire()
+        try:
+            conn.begin()
+        except OSError:
+            self._pool.release(conn, broken=True)
+            conn = self._pool.acquire()
             try:
                 conn.begin()
-                yield conn
-                conn.commit()
             except Exception:
-                conn.rollback()
+                self._pool.release(conn, broken=True)
                 raise
-            finally:
-                conn.close()
+        except Exception:
+            self._pool.release(conn, broken=True)
+            raise
+
+        broken = False
+        try:
+            yield conn
+            conn.commit()
+        except OSError:
+            broken = True
+            raise
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                broken = True
+            raise
+        finally:
+            self._pool.release(conn, broken=broken or conn.is_closed())
 
     def _ensure_database_exists(self) -> None:
         """PostgreSQL sunucusunda `akalin_proxy_db` veritabanı yoksa otomatik oluşturur."""
@@ -556,6 +794,54 @@ class ProxyPostgresDatabaseManager:
             ).fetchone()
             return dict(row) if row else None
 
+    def get_proxy_by_endpoint(self, endpoint: str) -> Optional[Dict[str, Any]]:
+        clean = (endpoint or "").strip()
+        if "://" in clean:
+            clean = clean.split("://", 1)[1].strip()
+        if not clean:
+            return None
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT id, protocol, endpoint, country, city, proxy_type,
+                       provider, latency_ms, status, fails
+                FROM proxy_nodes
+                WHERE endpoint = ?
+                """,
+                (clean,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def acquire_replacement_proxy(
+        self,
+        exclude_ids: Optional[Set[str]] = None,
+        exclude_endpoints: Optional[Set[str]] = None,
+        target_host: Optional[str] = None,
+        exclude_protocols: Optional[Set[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Hariç tutulanlar dışında hedef alan adına en uygun, düşük gecikmeli aktif yedek proxy döner (<1ms)."""
+        excl_ids = exclude_ids or set()
+        excl_eps = exclude_endpoints or set()
+        excl_protos = {p.strip().lower() for p in (exclude_protocols or set()) if p.strip()}
+        norm_host = self.normalize_target_host(target_host)
+        candidates = [
+            p
+            for p in self._get_cached_active_proxies()
+            if str(p.get("id")) not in excl_ids
+            and str(p.get("endpoint")) not in excl_eps
+            and str(p.get("protocol") or "").strip().lower() not in excl_protos
+        ]
+        if not candidates:
+            return None
+        candidates.sort(
+            key=lambda p: (
+                *self._domain_rank_tuple(str(p["id"]), norm_host),
+                int(p.get("fails") or 0),
+                int(p.get("latency_ms") or 999),
+            )
+        )
+        return candidates[0]
+
     def get_existing_endpoints(self) -> Set[str]:
         with self.connection() as conn:
             rows = conn.execute("SELECT endpoint FROM proxy_nodes").fetchall()
@@ -597,7 +883,54 @@ class ProxyPostgresDatabaseManager:
                     now_iso,
                 ),
             )
+        self.clear_temp_blocked(proxy_id=str(node["id"]), endpoint=str(node["endpoint"]))
+        self.invalidate_active_cache()
         return self.get_proxy_by_id(node["id"]) or node
+
+    def insert_proxies_bulk(self, nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Birden fazla proxy kaydını tek bir PostgreSQL transaction içinde toplu olarak ekler."""
+        if not nodes:
+            return []
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self.connection() as conn:
+            for node in nodes:
+                conn.execute(
+                    """
+                    INSERT INTO proxy_nodes (
+                        id, protocol, endpoint, country, city, proxy_type,
+                        provider, latency_ms, status, fails, last_checked_at,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (endpoint) DO UPDATE SET
+                        protocol = EXCLUDED.protocol,
+                        country = EXCLUDED.country,
+                        city = EXCLUDED.city,
+                        proxy_type = EXCLUDED.proxy_type,
+                        provider = EXCLUDED.provider,
+                        latency_ms = EXCLUDED.latency_ms,
+                        status = EXCLUDED.status,
+                        updated_at = EXCLUDED.updated_at
+                    """,
+                    (
+                        node["id"],
+                        node.get("protocol", "socks5"),
+                        node["endpoint"],
+                        node.get("country", "TR"),
+                        node.get("city", "Custom"),
+                        node.get("proxy_type", "residential"),
+                        node.get("provider", "Custom Node"),
+                        int(node.get("latency_ms", 45)),
+                        node.get("status", "active"),
+                        int(node.get("fails", 0)),
+                        now_iso,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+        for node in nodes:
+            self.clear_temp_blocked(proxy_id=str(node["id"]), endpoint=str(node["endpoint"]))
+        self.invalidate_active_cache()
+        return list(nodes)
 
     def update_proxy_health(
         self,
@@ -605,6 +938,7 @@ class ProxyPostgresDatabaseManager:
         latency_ms: int,
         status: Optional[str] = None,
         reset_fails: bool = False,
+        fails: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self.connection() as conn:
@@ -615,15 +949,23 @@ class ProxyPostgresDatabaseManager:
             if not current:
                 return None
             next_status = status if status is not None else current["status"]
-            next_fails = 0 if reset_fails else int(current["fails"] or 0)
+            if reset_fails:
+                next_fails = 0
+            elif fails is not None:
+                next_fails = int(fails)
+            else:
+                next_fails = int(current["fails"] or 0)
             conn.execute(
                 """
                 UPDATE proxy_nodes
                 SET latency_ms = ?, status = ?, fails = ?, last_checked_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (int(latency_ms), next_status, next_fails, now_iso, now_iso, proxy_id),
+                (latency_ms, next_status, next_fails, now_iso, now_iso, proxy_id),
             )
+        if next_status == "active":
+            self.clear_temp_blocked(proxy_id=proxy_id)
+        self.invalidate_active_cache()
         return self.get_proxy_by_id(proxy_id)
 
     def delete_proxy_by_id(self, proxy_id: str) -> Optional[Dict[str, Any]]:
@@ -632,6 +974,7 @@ class ProxyPostgresDatabaseManager:
             return None
         with self.connection() as conn:
             conn.execute("DELETE FROM proxy_nodes WHERE id = ?", (proxy_id,))
+        self.invalidate_active_cache()
         return target
 
     @staticmethod
@@ -775,6 +1118,7 @@ class ProxyPostgresDatabaseManager:
                 active_count += sum(1 for a in added if a.get("status") == "active")
 
             self._pool_verified_at = time.time()
+            self.invalidate_active_cache()
             return {
                 "checked": len(proxies),
                 "active_count": active_count,
@@ -783,32 +1127,59 @@ class ProxyPostgresDatabaseManager:
         finally:
             self._heal_lock.release()
 
-    def acquire_rotating_proxies(self, count: int = 6) -> List[Dict[str, Any]]:
+    def acquire_rotating_proxies(
+        self,
+        count: int = 6,
+        max_latency_ms: int = 800,
+        target_host: Optional[str] = None,
+        exclude_protocols: Optional[Set[str]] = None,
+    ) -> List[Dict[str, Any]]:
         """
-        Her istek/batch için `akalin_proxy_db` içerisindeki aktif ve düşük gecikmeli proxy'lerden
-        Round-Robin (dönüşümlü) bir alt küme döner; böylece ardışık istekler farklı IP'lerden çıkar.
+        Bellek içi önbellekten bloklamadan (<1ms) aktif, düşük gecikmeli ve hedef alan adına
+        en uygun proxy'lerden Round-Robin alt küme döner. Havuz eşik altındaysa arka planda takviye tetikler.
         """
-        self.verify_and_heal_proxy_pool(min_active=6, force=False)
-        with self.connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, protocol, endpoint, country, city, proxy_type,
-                       provider, latency_ms, status, fails
-                FROM proxy_nodes
-                WHERE status = 'active'
-                ORDER BY fails ASC, latency_ms ASC, id ASC
-                """
-            ).fetchall()
-            active = [dict(r) for r in rows]
+        active = self._get_cached_active_proxies()
+        excl_protos = {p.strip().lower() for p in (exclude_protocols or set()) if p.strip()}
+        if excl_protos:
+            active = [
+                p for p in active if str(p.get("protocol") or "").strip().lower() not in excl_protos
+            ]
+        if len(active) < 6 and self._replenish_callback is not None:
+            try:
+                self._replenish_callback(10)
+            except Exception:
+                pass
 
         if not active:
             return []
 
+        norm_host = self.normalize_target_host(target_host)
+
+        # Öncelik: hedef alan adında cezalı olmayan + fails=0 + latency_ms <= max_latency_ms hızlı düğümler
+        def _sort_key(p: Dict[str, Any]) -> Tuple[int, int, int, int]:
+            dom_penalized, dom_neg_score = self._domain_rank_tuple(str(p["id"]), norm_host)
+            return (
+                dom_penalized,
+                dom_neg_score,
+                int(p.get("fails") or 0),
+                int(p.get("latency_ms") or 999),
+            )
+
+        fast_pool = [
+            p
+            for p in active
+            if int(p.get("fails") or 0) == 0
+            and int(p.get("latency_ms") or 999) <= max_latency_ms
+            and self._domain_rank_tuple(str(p["id"]), norm_host)[0] == 0
+        ]
+        selected_pool = fast_pool if len(fast_pool) >= max(count, 3) else active
+        selected_pool.sort(key=_sort_key)
+
         with self._lock:
-            n = len(active)
+            n = len(selected_pool)
             start = self._rotation_cursor % n
             self._rotation_cursor = (self._rotation_cursor + 1) % n
-            rotated = active[start:] + active[:start]
+            rotated = selected_pool[start:] + selected_pool[:start]
             return rotated[: max(1, min(count, n))]
 
     def record_proxy_outcome(
@@ -817,11 +1188,15 @@ class ProxyPostgresDatabaseManager:
         success: bool,
         latency_ms: Optional[int] = None,
         cooldown_threshold: int = 3,
+        target_host: Optional[str] = None,
+        is_tunnel_latency: bool = False,
     ) -> None:
         """
-        Proxy üzerinden yapılan isteğin sonucunu `akalin_proxy_db` içine işler.
-        Hata sayısı eşiği aşarsa proxy'yi otomatik olarak `cooldown` durumuna alır.
+        Proxy kullanım sonucunu alan adı skoru ve veritabanına işler.
+        Tam LLM yanıt sürelerinin (>2500ms) ağ tünel `latency_ms` metriğini bozup çalışan
+        proxy'yi `fast_pool` dışına itmesini engeller (EWMA yumuşatma).
         """
+        self.record_domain_outcome(proxy_id, target_host, success)
         now_iso = datetime.now(timezone.utc).isoformat()
         with self.connection() as conn:
             row = conn.execute(
@@ -833,7 +1208,12 @@ class ProxyPostgresDatabaseManager:
             cur_lat = int(row["latency_ms"] or 65)
             cur_fails = int(row["fails"] or 0)
             if success:
-                new_lat = int(latency_ms) if latency_ms is not None else cur_lat
+                if latency_ms is not None and (is_tunnel_latency or latency_ms <= 2500):
+                    clamped = max(5, min(2500, latency_ms))
+                    new_lat = int(cur_lat * 0.6 + clamped * 0.4)
+                else:
+                    # LLM tam yanıt süresi (ör. 20 sn) ağ gecikmesi değildir; mevcut tünel gecikmesini koru
+                    new_lat = cur_lat
                 conn.execute(
                     """
                     UPDATE proxy_nodes
@@ -843,6 +1223,7 @@ class ProxyPostgresDatabaseManager:
                     """,
                     (new_lat, now_iso, now_iso, proxy_id),
                 )
+                self.clear_temp_blocked(proxy_id=proxy_id)
             else:
                 next_fails = cur_fails + 1
                 next_status = "cooldown" if next_fails >= cooldown_threshold else str(row["status"] or "active")
@@ -859,6 +1240,7 @@ class ProxyPostgresDatabaseManager:
                     """,
                     (next_status, next_fails, now_iso, now_iso, proxy_id),
                 )
+        self.invalidate_active_cache()
 
     @staticmethod
     def _parse_proxy_endpoint(endpoint: str) -> Tuple[str, int, Optional[str], Optional[str]]:
@@ -1194,41 +1576,67 @@ class ProxyPostgresDatabaseManager:
                 }
             return snapshot
 
-    def fetch_free_proxies_sync(self, protocol: str = "all", limit: int = 6) -> List[Dict[str, Any]]:
-        limit = max(1, min(25, int(limit or 6)))
-        sample_budget = max(limit * 5, 36)
+    def fetch_free_proxies_sync(
+        self,
+        protocol: str = "all",
+        limit: int = 6,
+        only_live: bool = False,
+        excluded_endpoints: Optional[Set[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        limit = max(1, min(25, limit or 6))
+        sample_budget = max(limit * 8, 64) if only_live else max(limit * 6, 48)
         existing = self.get_existing_endpoints()
+        if excluded_endpoints:
+            existing.update(excluded_endpoints)
         protos = ["socks5", "socks4", "https", "http"] if protocol == "all" else [protocol.lower()]
-        collected: List[Tuple[str, str]] = []
-
         ctx = _create_verified_ssl_context()
-        per_proto_cap = max(8, sample_budget // max(1, len(protos)))
+
+        # 1. Tüm feed URL'lerini paralel indir (seri 20-40s yerine ~2-4s)
+        feed_jobs: List[Tuple[str, str]] = []
         for proto in protos:
-            proto_added = 0
             for url in PROXY_FEED_SOURCES.get(proto, PROXY_FEED_SOURCES["http"]):
+                feed_jobs.append((proto, url))
+
+        def _download_feed(proto_name: str, feed_url: str) -> Tuple[str, List[str]]:
+            try:
+                req = urllib.request.Request(
+                    feed_url,
+                    headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=4, context=ctx) as resp:
+                    if resp.status == 200:
+                        return (proto_name, resp.read().decode("utf-8", errors="ignore").splitlines())
+            except Exception:
+                pass
+            return (proto_name, [])
+
+        proto_buckets: Dict[str, List[str]] = {p: [] for p in protos}
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(feed_jobs)))) as dl_pool:
+            futs = [dl_pool.submit(_download_feed, p, u) for p, u in feed_jobs]
+            for fut in as_completed(futs):
                 try:
-                    req = urllib.request.Request(
-                        url,
-                        headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"},
-                        method="GET",
-                    )
-                    with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
-                        if resp.status == 200:
-                            lines = resp.read().decode("utf-8", errors="ignore").splitlines()
-                            random.shuffle(lines)
-                            for line in lines:
-                                clean = line.strip()
-                                if not re.match(r"^\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}$", clean) or clean in existing:
-                                    continue
-                                if proto in ("http", "https") and clean.endswith(":80"):
-                                    continue
-                                existing.add(clean)
-                                collected.append((proto, clean))
-                                proto_added += 1
-                                if proto_added >= per_proto_cap or len(collected) >= sample_budget:
-                                    break
+                    p_name, lines = fut.result()
+                    if lines:
+                        proto_buckets.setdefault(p_name, []).extend(lines)
                 except Exception:
                     pass
+
+        collected: List[Tuple[str, str]] = []
+        per_proto_cap = max(12, sample_budget // max(1, len(protos)))
+        for proto in protos:
+            lines = proto_buckets.get(proto, [])
+            random.shuffle(lines)
+            proto_added = 0
+            for line in lines:
+                clean = line.strip()
+                if not re.match(r"^\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}$", clean) or clean in existing:
+                    continue
+                if proto in ("http", "https") and clean.endswith(":80"):
+                    continue
+                existing.add(clean)
+                collected.append((proto, clean))
+                proto_added += 1
                 if proto_added >= per_proto_cap or len(collected) >= sample_budget:
                     break
             if len(collected) >= sample_budget:
@@ -1242,18 +1650,40 @@ class ProxyPostgresDatabaseManager:
                     existing.add(ep)
                     collected.append((proto, ep))
 
-        verified_candidates: List[Tuple[str, str, int, bool]] = []
+        # 2. İki kademeli paralel eleme:
+        #    Kademe A: 64 worker + 0.8s hızlı TCP ön eleme (ölülerin %90'ını <1s'de eler)
+        #    Kademe B: Yalnızca TCP canlı adaylara 32 worker ile gerçek HTTPS tünel testi
+        tcp_alive: List[Tuple[str, str, int]] = []
         if collected:
-            with ThreadPoolExecutor(max_workers=24) as pool:
+            with ThreadPoolExecutor(max_workers=min(64, len(collected))) as tcp_pool:
+                tcp_map = {
+                    tcp_pool.submit(self.probe_proxy_tcp_sync, p_ep, 0.8): (p_proto, p_ep)
+                    for (p_proto, p_ep) in collected
+                }
+                for fut in as_completed(tcp_map):
+                    p_proto, p_ep = tcp_map[fut]
+                    try:
+                        ok_tcp, tcp_ms = fut.result()
+                    except Exception:
+                        ok_tcp, tcp_ms = (False, 999)
+                    if ok_tcp:
+                        tcp_alive.append((p_proto, p_ep, tcp_ms))
+
+        tcp_alive.sort(key=lambda x: x[2])
+        tls_targets = tcp_alive[: max(limit * 4, 28)]
+
+        verified_candidates: List[Tuple[str, str, int, bool]] = []
+        if tls_targets:
+            with ThreadPoolExecutor(max_workers=min(32, len(tls_targets))) as tls_pool:
                 fut_map = {
-                    pool.submit(
+                    tls_pool.submit(
                         self.probe_proxy_https_tunnel_sync,
                         {"protocol": p_proto, "endpoint": p_ep},
                         "text.pollinations.ai",
                         443,
-                        2.3,
+                        2.0,
                     ): (p_proto, p_ep)
-                    for (p_proto, p_ep) in collected
+                    for (p_proto, p_ep, _tcp_ms) in tls_targets
                 }
                 for fut in as_completed(fut_map):
                     p_proto, p_ep = fut_map[fut]
@@ -1264,12 +1694,16 @@ class ProxyPostgresDatabaseManager:
                     verified_candidates.append((p_proto, p_ep, ms, ok))
 
         verified_candidates.sort(key=lambda x: (0 if x[3] else 1, x[2]))
+        if only_live:
+            live_only = [c for c in verified_candidates if c[3]]
+            fast_live = [c for c in live_only if c[2] <= 800]
+            verified_candidates = fast_live if len(fast_live) >= limit else live_only
 
-        added: List[Dict[str, Any]] = []
+        nodes_to_save: List[Dict[str, Any]] = []
         for proto, ep, ms, is_live in verified_candidates[:limit]:
             ctry, city = random.choice(PROXY_REGIONS)
             ptype = random.choice(["datacenter", "residential", "isp"])
-            node = {
+            nodes_to_save.append({
                 "id": f"prx-{uuid.uuid4().hex[:5]}",
                 "protocol": proto,
                 "endpoint": ep,
@@ -1280,10 +1714,8 @@ class ProxyPostgresDatabaseManager:
                 "latency_ms": ms if is_live else random.randint(180, 390),
                 "status": "active" if is_live else "cooldown",
                 "fails": 0 if is_live else 2,
-            }
-            saved = self.insert_proxy(node)
-            added.append(saved)
-        return added
+            })
+        return self.insert_proxies_bulk(nodes_to_save)
 
     # =========================================================================
     # Browser Sessions & Telemetry Operations
